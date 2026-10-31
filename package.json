@@ -1,0 +1,60 @@
+{
+  "name": "@quokkaquery/asp",
+  "version": "0.1.0",
+  "description": "Answer Set Programming in TypeScript — Clingo-style syntax, safe-rule grounder with arithmetic, ranges, choice rules and #count aggregates, and a CDCL-based stable model solver",
+  "keywords": [
+    "answer-set-programming",
+    "asp",
+    "clingo",
+    "logic-programming",
+    "stable-models",
+    "constraint-solving",
+    "sat",
+    "typescript"
+  ],
+  "homepage": "https://quokkaquery.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nodlume/asp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Nodlume/asp/issues"
+  },
+  "author": {
+    "name": "QuokkaQuery",
+    "url": "https://quokkaquery.com"
+  },
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "API.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}
