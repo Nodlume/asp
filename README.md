@@ -14,6 +14,34 @@ dependencies, so it runs anywhere JavaScript does: browsers, Node, workers, edge
   approach), so non-tight programs (reachability, Hamiltonian cycles, transitive closure
   over chosen edges) are handled correctly. Enumerate one, N, or all models.
 
+## When to use this (and when to use Clingo)
+
+This is a **small, zero-dependency** solver (about 2,000 lines of TypeScript, no WebAssembly,
+no native binaries, nothing to download at runtime). It exists for the cases where reaching
+for [Clingo](https://potassco.org/clingo/) is more integration than the problem deserves:
+
+- **Quick usage without integration steps.** `npm install`, one import, pass a string, get
+  models back. No build toolchain for a native module, no WASM loader, no worker setup, no
+  bundler configuration for `.wasm` assets.
+- **Browser and edge runtimes.** Runs unchanged in the browser, web workers, Deno, Bun, and
+  edge functions, because it is plain ES modules.
+- **Embedded rule logic in applications.** Configuration validation, scheduling and
+  assignment with a few hundred variables, puzzle and game logic, dependency resolution,
+  access-control rule evaluation, test fixtures that enumerate every valid combination.
+- **Teaching and prototyping.** Readable source, inspectable grounding (`groundToString`),
+  solver statistics, and deterministic behaviour.
+
+Reach for Clingo (natively or via `clingo-wasm`) when you need:
+
+- the full language: `#sum`, `#min`/`#max`, optimisation (`#minimize`), disjunctive heads,
+  conditional literals everywhere, theory atoms, Python/Lua scripting, multi-shot solving;
+- industrial scale: millions of ground rules, hard combinatorial instances where a tuned
+  CDCL solver with clause deletion and preprocessing is one to two orders of magnitude faster;
+- guarantees about memory on very large groundings.
+
+The language this library accepts is a strict subset of Clingo's, so programs written here
+run unchanged under Clingo if you outgrow it.
+
 ## Install
 
 ```bash
