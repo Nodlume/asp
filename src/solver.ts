@@ -1,31 +1,55 @@
+import type { Predicate } from './build.js';
+import { CodecError } from './codec.js';
 import { isGLit, type GLit, type GroundAtom, type GroundProgram } from './ground.js';
 import { SatSolver } from './sat.js';
+import { compareTuple, groundKey } from './terms.js';
 
+/**
+ * Stable-model search for ground answer set programs: translates a `GroundProgram`
+ * into SAT clauses, runs the CDCL solver, and rejects non-stable candidates with
+ * lazily added loop formulas.
+ */
+
+/**
+ * One stable model. `get` and `has` query all true atoms via typed `Predicate`
+ * handles (regardless of `show`), while `atoms`, `symbols`, and `toString()`
+ * reflect the `show` projection.
+ */
 export interface Model {
-  /** True atoms selected by `#show` (all atoms when there are no `#show` statements), sorted by key. */
+  /** Decode all true atoms of `pred` (including hidden predicates) into typed tuples sorted in Clingo term order. */
+  get<Args extends readonly unknown[]>(pred: Predicate<Args>): Args[];
+  /** Compile-time checked membership test over all true atoms (including hidden predicates). */
+  has<Args extends readonly unknown[]>(pred: Predicate<Args>, ...args: Args): boolean;
+  /** True atoms selected by `show` (all atoms when `shows` is `null`), sorted by key. */
   atoms: GroundAtom[];
-  /** Every true atom. */
+  /** Every true atom, sorted by key. */
   all: GroundAtom[];
-  /** Keys of the shown atoms, e.g. `['color(1,red)', 'color(2,blue)']`. */
+  /** Keys of the shown atoms, e.g. `['col(1,r)', 'col(2,b)']`. */
   symbols: string[];
-  /** Membership test by key, over all true atoms. */
-  has(key: string): boolean;
+  /** Shown symbols joined with single spaces. */
   toString(): string;
 }
 
+/** Controls how many stable models `solve` enumerates and lets the caller stop early. */
 export interface SolveOptions {
-  /** Maximum number of models to compute. 0 = all. Default 1. */
+  /** Maximum number of models to compute. 0 (or any value <= 0) = all. Default 1. */
   models?: number;
   /** Called for each model; return `false` to stop enumerating. */
   onModel?: (model: Model) => boolean | void;
 }
 
+/**
+ * Outcome of `solve`. When enumeration stops because of the `models` limit or
+ * `onModel`, `exhausted` is false even if no further models exist.
+ */
 export interface SolveResult {
+  /** Stable models in the order they were found. */
   models: Model[];
   /** True if at least one stable model exists. */
   satisfiable: boolean;
   /** True if every stable model was enumerated (no more exist). */
   exhausted: boolean;
+  /** SAT solver counters, the number of loop formulas added, and total SAT variables (atoms plus auxiliary gates). */
   stats: { conflicts: number; decisions: number; loopFormulas: number; variables: number };
 }
 
@@ -235,7 +259,13 @@ function unsat(sat: SatSolver, loopFormulas: number): SolveResult {
 }
 
 /** True atoms that cannot be derived from founded atoms via a support whose body holds. */
-function unfoundedSet(truth: Uint8Array, founded: Uint8Array, supports: Support[][], dependents: number[][], sat: SatSolver): number[] {
+function unfoundedSet(
+  truth: Uint8Array,
+  founded: Uint8Array,
+  supports: Support[][],
+  dependents: number[][],
+  sat: SatSolver,
+): number[] {
   const n = truth.length;
   founded.fill(0);
   // A support's `v` may be a bare (possibly negative) literal when the body has a single element.
@@ -255,10 +285,11 @@ function unfoundedSet(truth: Uint8Array, founded: Uint8Array, supports: Support[
     return false;
   };
   const queue: number[] = [];
-  for (let a = 0; a < n; a++) if (truth[a] && canFound(a)) {
-    founded[a] = 1;
-    queue.push(a);
-  }
+  for (let a = 0; a < n; a++)
+    if (truth[a] && canFound(a)) {
+      founded[a] = 1;
+      queue.push(a);
+    }
   while (queue.length > 0) {
     const a = queue.pop()!;
     for (const d of dependents[a]) {
@@ -324,10 +355,22 @@ function makeModel(gp: GroundProgram, truth: Uint8Array): Model {
   const keys = new Set(all.map((a) => a.key));
   const symbols = atoms.map((a) => a.key);
   return {
+    get<Args extends readonly unknown[]>(pred: Predicate<Args>): Args[] {
+      const matching = all.filter((a) => a.name === pred.name && a.args.length === pred.arity);
+      matching.sort((x, y) => compareTuple(x.args, y.args));
+      return matching.map((a) => pred.codecs.map((c, i) => c.decode(a.args[i])) as unknown as Args);
+    },
+    has<Args extends readonly unknown[]>(pred: Predicate<Args>, ...args: Args): boolean {
+      if (args.length !== pred.arity) {
+        throw new CodecError(`predicate "${pred.name}" expects ${pred.arity} argument${pred.arity === 1 ? '' : 's'}, got ${args.length}`);
+      }
+      const encoded = pred.codecs.map((c, i) => c.encode(args[i]));
+      const key = encoded.length === 0 ? pred.name : `${pred.name}(${encoded.map(groundKey).join(',')})`;
+      return keys.has(key);
+    },
     atoms,
     all,
     symbols,
-    has: (key) => keys.has(key),
     toString: () => symbols.join(' '),
   };
 }

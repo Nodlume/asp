@@ -1,3 +1,14 @@
+/**
+ * Grounder: turns a program with variables into a propositional program over
+ * integer atom ids.
+ *
+ * Rules are instantiated repeatedly against the set of atoms that could
+ * possibly be derived, until a pass adds no new atom (a fixpoint). Ids are
+ * then assigned to that set; negative literals on atoms outside it are
+ * dropped as trivially true, and rules needing such an atom positively are
+ * discarded. Aggregates are grounded as `#count` items (`GCount`).
+ */
+import { program as normalizeProgram, ruleToString, ruleVarNames, type ProgramInput } from './build.js';
 import {
   EvalError,
   arithmeticVars,
@@ -5,8 +16,8 @@ import {
   evalTerm,
   expandTerm,
   groundKey,
+  hasExpandableTerm,
   isBound,
-  substituteConsts,
   termToString,
   termVars,
   undo,
@@ -20,17 +31,16 @@ import type {
   CmpLiteral,
   ConditionLiteral,
   GroundTerm,
-  Head,
   Literal,
   Program,
   Rule,
   ShowSignature,
   Term,
 } from './types.js';
-import { parseTerm } from './parser.js';
 
 // ------------------------------------------------------------------ ground program types
 
+/** A ground atom that may be derivable; `id` is its index in `GroundProgram.atoms`. */
 export interface GroundAtom {
   id: number;
   name: string;
@@ -39,11 +49,17 @@ export interface GroundAtom {
   key: string;
 }
 
+/** A ground literal: atom id, with `neg` set for default negation (`not a`). */
 export interface GLit {
   atom: number;
   neg: boolean;
 }
 
+/**
+ * A ground `#count` aggregate body item. `lower`/`upper` are inclusive
+ * bounds, null when absent. Elements whose condition needs an underivable
+ * atom positively are dropped, so `elements` may be empty.
+ */
 export interface GCount {
   kind: 'count';
   negated: boolean;
@@ -53,14 +69,23 @@ export interface GCount {
   elements: { tuple: string; cond: GLit[] }[];
 }
 
+/** One item of a ground rule body; distinguish the variants with `isGLit`. */
 export type GBodyItem = GLit | GCount;
 
+/**
+ * A ground choice head: each element's atom may be chosen when its condition
+ * holds. `lower`/`upper` bound the number chosen, null when absent.
+ */
 export interface GChoice {
   elements: { atom: number; cond: GLit[] }[];
   lower: number | null;
   upper: number | null;
 }
 
+/**
+ * A ground rule. `head` set means a normal rule, `choice` set means a choice
+ * rule, and both null means an integrity constraint. An empty body is a fact.
+ */
 export interface GRule {
   /** Head atom id for normal rules, null for constraints and choice rules. */
   head: number | null;
@@ -68,24 +93,33 @@ export interface GRule {
   body: GBodyItem[];
 }
 
+/**
+ * Output of `ground`: `atoms` indexed by id, rules deduplicated by their
+ * ground text, and `shows` copied unchanged from the input program.
+ */
 export interface GroundProgram {
   atoms: GroundAtom[];
   rules: GRule[];
   shows: ShowSignature[] | null;
 }
 
+/** Options for `ground`. */
 export interface GroundOptions {
-  /** `#const` overrides, e.g. `{ n: 8 }` or `{ mode: 'fast' }`. Values may be numbers or Clingo term text. */
-  consts?: Record<string, number | string>;
   /** Abort when more than this many ground atoms exist (guards against non-terminating programs). Default 1e6. */
   maxAtoms?: number;
 }
 
+/**
+ * Thrown for unsafe rules, invalid range/pool placement, non-integer aggregate
+ * or choice bounds, and exceeding `maxAtoms`. An `EvalError` while instantiating
+ * a rule is not rethrown; that instance is skipped instead.
+ */
 export class GroundError extends Error {}
 
+/** Type guard separating a plain literal from a `GCount` (checks for an `atom` field). */
 export const isGLit = (item: GBodyItem): item is GLit => 'atom' in item;
 
-// ------------------------------------------------------------------ internal representations
+// ------------------------------------------------------------------ private representations
 
 interface AtomRec {
   name: string;
@@ -118,6 +152,8 @@ type PreparedLiteral =
 
 interface PreparedRule {
   rule: Rule;
+  text: string;
+  varNames: Map<string, string>;
   body: PreparedLiteral[];
   choice?: { elements: { atom: Atom; condition: PreparedLiteral[] }[]; lower?: Term; upper?: Term };
 }
@@ -145,13 +181,22 @@ function literalVars(l: Literal | ConditionLiteral, out: Set<string>): Set<strin
   return out;
 }
 
-function prepareCondition(lits: ConditionLiteral[]): PreparedLiteral[] {
-  return lits.map((l) => prepareLiteral(l, new Set()));
+function rejectExpandableInAtom(atom: Atom, text: string): void {
+  for (const a of atom.args) {
+    if (hasExpandableTerm(a)) {
+      throw new GroundError(`range and pool terms are only allowed in rule heads and "=" assignments in "${text}"`);
+    }
+  }
 }
 
-function prepareLiteral(l: Literal, outsideVars: Set<string>): PreparedLiteral {
+function prepareCondition(lits: ConditionLiteral[], text: string): PreparedLiteral[] {
+  return lits.map((l) => prepareLiteral(l, new Set(), text));
+}
+
+function prepareLiteral(l: Literal, outsideVars: Set<string>, text: string): PreparedLiteral {
   switch (l.kind) {
     case 'atom': {
+      rejectExpandableInAtom(l.atom, text);
       if (l.negated) return { kind: 'neg', lit: l, required: literalVars(l, new Set()) };
       const required = new Set<string>();
       for (const a of l.atom.args) arithmeticVars(a, required);
@@ -165,17 +210,26 @@ function prepareLiteral(l: Literal, outsideVars: Set<string>): PreparedLiteral {
       for (const v of own) if (outsideVars.has(v)) required.add(v);
       if (l.lower) for (const v of termVars(l.lower)) required.add(v);
       if (l.upper) for (const v of termVars(l.upper)) required.add(v);
+      for (const e of l.elements) {
+        for (const t of e.terms) {
+          if (hasExpandableTerm(t)) {
+            throw new GroundError(`range and pool terms are only allowed in rule heads and "=" assignments in "${text}"`);
+          }
+        }
+      }
       return {
         kind: 'agg',
         lit: l,
         required,
-        elements: l.elements.map((e) => ({ terms: e.terms, condition: prepareCondition(e.condition) })),
+        elements: l.elements.map((e) => ({ terms: e.terms, condition: prepareCondition(e.condition, text) })),
       };
     }
   }
 }
 
 function prepareRule(rule: Rule): PreparedRule {
+  const text = rule.text ?? ruleToString(rule);
+  const varNames = ruleVarNames(rule);
   // Variables outside each aggregate: head + other body literals.
   const headVars = new Set<string>();
   if (rule.head.kind === 'atom') for (const a of rule.head.atom.args) termVars(a, headVars);
@@ -192,12 +246,12 @@ function prepareRule(rule: Rule): PreparedRule {
     rule.body.forEach((o, j) => {
       if (j !== i) literalVars(o, outside);
     });
-    return prepareLiteral(l, outside);
+    return prepareLiteral(l, outside, text);
   });
-  const prepared: PreparedRule = { rule, body };
+  const prepared: PreparedRule = { rule, text, varNames, body };
   if (rule.head.kind === 'choice') {
     prepared.choice = {
-      elements: rule.head.elements.map((e: ChoiceElement) => ({ atom: e.atom, condition: prepareCondition(e.condition) })),
+      elements: rule.head.elements.map((e: ChoiceElement) => ({ atom: e.atom, condition: prepareCondition(e.condition, text) })),
       lower: rule.head.lower,
       upper: rule.head.upper,
     };
@@ -222,8 +276,13 @@ function staticReady(item: PreparedLiteral, bound: Set<string>): boolean {
   return (item.lit.left.kind === 'var' && rb) || (item.lit.right.kind === 'var' && lb);
 }
 
+function unsafe(vars: Set<string>, varNames: Map<string, string>, text: string): never {
+  const names = [...vars].map((v) => varNames.get(v) ?? (v.startsWith('_') ? '_' : v));
+  throw new GroundError(`unsafe rule: variable${names.length > 1 ? 's' : ''} ${names.join(', ')} not bound by a positive body literal in "${text}"`);
+}
+
 /** Simulate the binding order; bind everything the literals can bind. Throws listing unbound variables. */
-function bindAll(items: PreparedLiteral[], bound: Set<string>, text: string): void {
+function bindAll(items: PreparedLiteral[], bound: Set<string>, varNames: Map<string, string>, text: string): void {
   const remaining = [...items];
   let progress = true;
   while (remaining.length > 0 && progress) {
@@ -250,87 +309,48 @@ function bindAll(items: PreparedLiteral[], bound: Set<string>, text: string): vo
       } else for (const v of it.required) unbound.add(v);
     }
     for (const v of [...unbound]) if (bound.has(v)) unbound.delete(v);
-    unsafe(unbound, text);
+    unsafe(unbound, varNames, text);
   }
 }
 
-function unsafe(vars: Set<string>, text: string): never {
-  const names = [...vars].map((v) => (v.startsWith('_') ? '_' : v));
-  throw new GroundError(`unsafe rule: variable${names.length > 1 ? 's' : ''} ${names.join(', ')} not bound by a positive body literal in "${text}"`);
-}
-
-function requireBound(vars: Set<string>, bound: Set<string>, text: string): void {
+function requireBound(vars: Set<string>, bound: Set<string>, varNames: Map<string, string>, text: string): void {
   const missing = new Set<string>();
   for (const v of vars) if (!bound.has(v)) missing.add(v);
-  if (missing.size > 0) unsafe(missing, text);
+  if (missing.size > 0) unsafe(missing, varNames, text);
 }
 
 function checkSafety(pr: PreparedRule): void {
-  const text = pr.rule.text ?? '<rule>';
+  const { text, varNames } = pr;
   const bound = new Set<string>();
-  bindAll(pr.body, bound, text);
+  bindAll(pr.body, bound, varNames, text);
   for (const it of pr.body) {
     if (it.kind !== 'agg') continue;
     for (const el of it.elements) {
       const local = new Set(bound);
-      bindAll(el.condition, local, text);
+      bindAll(el.condition, local, varNames, text);
       const tv = new Set<string>();
       for (const t of el.terms) termVars(t, tv);
-      requireBound(tv, local, text);
+      requireBound(tv, local, varNames, text);
     }
   }
   const head = pr.rule.head;
   if (head.kind === 'atom') {
     const hv = new Set<string>();
     for (const a of head.atom.args) termVars(a, hv);
-    requireBound(hv, bound, text);
+    requireBound(hv, bound, varNames, text);
   } else if (head.kind === 'choice' && pr.choice) {
     const bv = new Set<string>();
     if (pr.choice.lower) termVars(pr.choice.lower, bv);
     if (pr.choice.upper) termVars(pr.choice.upper, bv);
-    requireBound(bv, bound, text);
+    requireBound(bv, bound, varNames, text);
     for (const el of pr.choice.elements) {
       const local = new Set(bound);
-      bindAll(el.condition, local, text);
+      bindAll(el.condition, local, varNames, text);
       const av = new Set<string>();
       for (const a of el.atom.args) termVars(a, av);
-      requireBound(av, local, text);
+      requireBound(av, local, varNames, text);
     }
   }
-}
-
-function applyConsts(program: Program, overrides: Record<string, number | string>): Program {
-  const consts: Record<string, Term> = { ...program.consts };
-  for (const [k, v] of Object.entries(overrides)) consts[k] = typeof v === 'number' ? { kind: 'num', value: v } : parseTerm(v);
-  if (Object.keys(consts).length === 0) return program;
-  const sub = (t: Term) => substituteConsts(t, consts);
-  const subAtom = (a: Atom): Atom => ({ name: a.name, args: a.args.map(sub) });
-  const subCond = (l: ConditionLiteral): ConditionLiteral =>
-    l.kind === 'atom' ? { ...l, atom: subAtom(l.atom) } : { ...l, left: sub(l.left), right: sub(l.right) };
-  const subLit = (l: Literal): Literal => {
-    if (l.kind === 'aggregate') {
-      return {
-        ...l,
-        lower: l.lower && sub(l.lower),
-        upper: l.upper && sub(l.upper),
-        elements: l.elements.map((e) => ({ terms: e.terms.map(sub), condition: e.condition.map(subCond) })),
-      };
-    }
-    return subCond(l);
-  };
-  const subHead = (h: Head): Head => {
-    if (h.kind === 'atom') return { kind: 'atom', atom: subAtom(h.atom) };
-    if (h.kind === 'choice') {
-      return {
-        kind: 'choice',
-        elements: h.elements.map((e) => ({ atom: subAtom(e.atom), condition: e.condition.map(subCond) })),
-        lower: h.lower && sub(h.lower),
-        upper: h.upper && sub(h.upper),
-      };
-    }
-    return h;
-  };
-  return { ...program, rules: program.rules.map((r) => ({ ...r, head: subHead(r.head), body: r.body.map(subLit) })) };
 }
 
 // ------------------------------------------------------------------ grounder
@@ -393,7 +413,14 @@ class Grounder {
   }
 
   /** Enumerate substitutions satisfying `items` (as far as the possible-atom set is concerned). */
-  private match(items: PreparedLiteral[], sub: Substitution, trail: string[], text: string, cb: () => void): void {
+  private match(
+    items: PreparedLiteral[],
+    sub: Substitution,
+    trail: string[],
+    varNames: Map<string, string>,
+    text: string,
+    cb: () => void,
+  ): void {
     if (items.length === 0) {
       cb();
       return;
@@ -408,7 +435,7 @@ class Grounder {
         } else for (const v of it.required) unbound.add(v);
       }
       for (const v of [...unbound]) if (sub.has(v)) unbound.delete(v);
-      throw new GroundError(`unsafe rule: variable${unbound.size > 1 ? 's' : ''} ${[...unbound].join(', ')} not bound by a positive body literal in "${text}"`);
+      unsafe(unbound, varNames, text);
     }
     const item = items[idx];
     const rest = items.slice(0, idx).concat(items.slice(idx + 1));
@@ -422,14 +449,14 @@ class Grounder {
           const mark = trail.length;
           let ok = true;
           for (let k = 0; k < rec.args.length && ok; k++) ok = unify(item.lit.atom.args[k], rec.args[k], sub, trail);
-          if (ok) this.match(rest, sub, trail, text, cb);
+          if (ok) this.match(rest, sub, trail, varNames, text, cb);
           undo(sub, trail, mark);
         }
         return;
       }
       case 'neg':
       case 'agg':
-        this.match(rest, sub, trail, text, cb);
+        this.match(rest, sub, trail, varNames, text, cb);
         return;
       case 'cmp': {
         const { left, right, op } = item.lit;
@@ -443,7 +470,7 @@ class Grounder {
             if (e instanceof EvalError) return;
             throw e;
           }
-          if (holds) this.match(rest, sub, trail, text, cb);
+          if (holds) this.match(rest, sub, trail, varNames, text, cb);
           return;
         }
         const [v, valueTerm] = left.kind === 'var' && !lb ? [left.name, right] : [(right as { name: string }).name, left];
@@ -458,7 +485,7 @@ class Grounder {
           const mark = trail.length;
           sub.set(v, value);
           trail.push(v);
-          this.match(rest, sub, trail, text, cb);
+          this.match(rest, sub, trail, varNames, text, cb);
           undo(sub, trail, mark);
         }
         return;
@@ -497,10 +524,16 @@ class Grounder {
     return v.value;
   }
 
-  private groundAggregate(item: Extract<PreparedLiteral, { kind: 'agg' }>, sub: Substitution, trail: string[], text: string): KCount {
+  private groundAggregate(
+    item: Extract<PreparedLiteral, { kind: 'agg' }>,
+    sub: Substitution,
+    trail: string[],
+    varNames: Map<string, string>,
+    text: string,
+  ): KCount {
     const elements = new Map<string, { tuple: string; cond: KLit[] }>();
     for (const el of item.elements) {
-      this.match(el.condition, sub, trail, text, () => {
+      this.match(el.condition, sub, trail, varNames, text, () => {
         let tuple: string;
         try {
           tuple = el.terms.map((t) => groundKey(evalTerm(t, sub))).join(',');
@@ -525,15 +558,15 @@ class Grounder {
   private groundRule(pr: PreparedRule): void {
     const sub: Substitution = new Map();
     const trail: string[] = [];
-    const text = pr.rule.text ?? '<rule>';
-    this.match(pr.body, sub, trail, text, () => {
+    const { text, varNames } = pr;
+    this.match(pr.body, sub, trail, varNames, text, () => {
       let body: (KLit | KCount)[];
       try {
         body = [];
         for (const it of pr.body) {
           if (it.kind === 'pos') body.push({ atom: this.groundAtom(it.lit.atom, sub), neg: false });
           else if (it.kind === 'neg') body.push({ atom: this.groundAtom(it.lit.atom, sub), neg: true });
-          else if (it.kind === 'agg') body.push(this.groundAggregate(it, sub, trail, text));
+          else if (it.kind === 'agg') body.push(this.groundAggregate(it, sub, trail, varNames, text));
         }
       } catch (e) {
         if (e instanceof EvalError) return;
@@ -552,7 +585,7 @@ class Grounder {
           const elements: { atom: AtomRec; cond: KLit[] }[] = [];
           const seen = new Set<string>();
           for (const el of pr.choice!.elements) {
-            this.match(el.condition, sub, trail, text, () => {
+            this.match(el.condition, sub, trail, varNames, text, () => {
               const cond = this.instantiateCondition(el.condition, sub);
               for (const atom of this.expandAtom(el.atom, sub)) {
                 const key = `${atom.key}|${cond.map((c) => (c.neg ? 'not ' : '') + c.atom.key).join(',')}`;
@@ -650,9 +683,9 @@ class Grounder {
   }
 }
 
-/** Ground a parsed program into propositional rules over integer atom ids. */
-export function ground(program: Program, options: GroundOptions = {}): GroundProgram {
-  return new Grounder(applyConsts(program, options.consts ?? {}), options).run();
+/** Ground a program (or rule list / spec) into propositional rules over integer atom ids. */
+export function ground(input: ProgramInput, options: GroundOptions = {}): GroundProgram {
+  return new Grounder(normalizeProgram(input), options).run();
 }
 
 /** Render a ground program in Clingo-like text (useful for debugging). */

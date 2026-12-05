@@ -1,7 +1,7 @@
 {
   "name": "@quokkaquery/asp",
-  "version": "0.1.0",
-  "description": "Answer Set Programming in TypeScript — Clingo-style syntax, safe-rule grounder with arithmetic, ranges, choice rules and #count aggregates, and a CDCL-based stable model solver",
+  "version": "0.2.0",
+  "description": "Strongly typed Answer Set Programming in TypeScript — typed predicates, codecs and rule builders, safe-rule grounder with arithmetic, ranges, choice rules and #count aggregates, and a CDCL stable model solver",
   "keywords": [
     "answer-set-programming",
     "asp",

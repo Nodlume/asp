@@ -88,7 +88,7 @@ export class SatSolver {
     }
   }
 
-  // ------------------------------------------------------------ internals
+  // ------------------------------------------------------------ private helpers
 
   private grow(): void {
     const n = Math.max(16, this.assigns.length * 2);
