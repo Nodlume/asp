@@ -7,6 +7,7 @@ import {
   CodecError,
   assertIdent,
   boolCodec,
+  brandExpr,
   intCodec,
   isExpr,
   makeExpr,
@@ -19,7 +20,7 @@ import {
   type Expr,
   type TermInput,
 } from './codec.js';
-import { termToString } from './terms.js';
+import { assertVarIdent, termToString } from './terms.js';
 import type {
   AggregateElement,
   Atom,
@@ -63,14 +64,16 @@ function makeVar<T>(codec: Codec<T>, label?: string): Var<T> {
   const id = `V${n}`;
   const display = label ?? id;
   const term: VarTerm = { kind: 'var', name: id, label: display };
-  return { kind: 'expr', term, codec, id, label: display };
+  return brandExpr({ kind: 'expr', term, codec, id, label: display });
 }
 
 type TupleOf<T, N extends number, Acc extends T[] = []> = number extends N
   ? T[]
-  : Acc['length'] extends N
-    ? Acc
-    : TupleOf<T, N, [...Acc, T]>;
+  : `${N}` extends `-${string}` | `${string}.${string}`
+    ? T[]
+    : Acc['length'] extends N
+      ? Acc
+      : TupleOf<T, N, [...Acc, T]>;
 
 type VarsFromLabels<T, L extends readonly string[]> = { -readonly [I in keyof L]: Var<T> };
 
@@ -217,7 +220,11 @@ export const pow = (left: TermInput<number>, right: TermInput<number>): Expr<num
 /** Unary arithmetic negation `-x`. */
 export function neg(term: TermInput<number>): Expr<number> {
   const inner = resolveTerm(intCodec, term);
-  return makeExpr(inner.kind === 'num' ? { kind: 'num', value: -inner.value } : { kind: 'neg', term: inner }, intCodec);
+  if (inner.kind === 'num' && Number.isSafeInteger(-inner.value)) {
+    const v = -inner.value;
+    return makeExpr({ kind: 'num', value: v === 0 ? 0 : v }, intCodec);
+  }
+  return makeExpr({ kind: 'neg', term: inner }, intCodec);
 }
 
 /** Integer absolute value `|x|`. */
@@ -279,7 +286,10 @@ export function given(atom: PosAtomLiteral, ...condition: ConditionLiteral[]): C
 
 function shiftBound(bound: TermInput<number>, delta: 1 | -1): Term {
   const term = resolveTerm(intCodec, bound);
-  if (term.kind === 'num') return { kind: 'num', value: term.value + delta };
+  if (term.kind === 'num' && Number.isSafeInteger(term.value + delta)) {
+    const shifted = term.value + delta;
+    return { kind: 'num', value: shifted === 0 ? 0 : shifted };
+  }
   return { kind: 'binop', op: delta > 0 ? '+' : '-', left: term, right: { kind: 'num', value: 1 } };
 }
 
@@ -395,8 +405,17 @@ export function facts(...args: unknown[]): Rule[] {
   if (typeof args[0] === 'function') {
     const pred = args[0] as Predicate<readonly unknown[]>;
     const tuples = args[1] as Iterable<readonly unknown[]>;
+    const arity = pred.arity;
     const out: Rule[] = [];
-    for (const tuple of tuples) out.push(fact(pred(...tuple)));
+    for (const tuple of tuples) {
+      if (!Array.isArray(tuple) || tuple.length !== arity) {
+        throw new CodecError(
+          `predicate "${pred.name}" expects ${arity} argument${arity === 1 ? '' : 's'}, got ${Array.isArray(tuple) ? tuple.length : typeof tuple}`,
+        );
+      }
+      const termArgs = pred.codecs.map((c, i) => c.encode(tuple[i]));
+      out.push(withText({ head: { kind: 'atom', atom: { name: pred.name, args: termArgs } }, body: [] }));
+    }
     return out;
   }
   return (args as PosAtomLiteral[]).map(fact);
@@ -447,13 +466,28 @@ export interface ProgramSpec {
 /** Flexible program input: a normalized `Program`, a `{ rules, show? }` spec, or a flat/nested rule array. */
 export type ProgramInput = Program | ProgramSpec | ReadonlyArray<Rule | readonly Rule[]>;
 
+function normalizeShows(shows: readonly ShowSignature[] | null | undefined): ShowSignature[] | null {
+  if (shows === undefined || shows === null) return null;
+  if (!Array.isArray(shows)) throw new CodecError('expected show signature array');
+  return shows.map((s) => {
+    if (!s || (typeof s !== 'object' && typeof s !== 'function')) {
+      throw new CodecError('expected ShowSignature object');
+    }
+    assertIdent(s.name, 'predicate name', true);
+    if (typeof s.arity !== 'number' || !Number.isSafeInteger(s.arity) || s.arity < 0) {
+      throw new CodecError(`invalid predicate arity ${String(s.arity)} for "${s.name}"`);
+    }
+    return { name: s.name, arity: s.arity === 0 ? 0 : s.arity };
+  });
+}
+
 function flattenRules(entries: ReadonlyArray<Rule | readonly Rule[]>): Rule[] {
   const out: Rule[] = [];
   for (const entry of entries) {
     if (Array.isArray(entry)) {
-      for (const r of entry) out.push(r.text ? r : withText(r));
+      for (const r of entry) out.push(withText(r));
     } else {
-      out.push((entry as Rule).text ? (entry as Rule) : withText(entry as Rule));
+      out.push(withText(entry as Rule));
     }
   }
   return out;
@@ -465,12 +499,12 @@ export function program(input: ProgramInput): Program {
     return { rules: flattenRules(input), shows: null };
   }
   if ('shows' in input) {
-    return { rules: flattenRules(input.rules), shows: input.shows };
+    return { rules: flattenRules(input.rules), shows: normalizeShows(input.shows) };
   }
   const spec = input as ProgramSpec;
   return {
     rules: flattenRules(spec.rules),
-    shows: spec.show === undefined || spec.show === null ? null : spec.show.map((s) => ({ name: s.name, arity: s.arity })),
+    shows: normalizeShows(spec.show),
   };
 }
 
@@ -559,35 +593,59 @@ export function ruleVarNames(rule: Rule): Map<string, string> {
   return byId;
 }
 
+const CMP_OPS = new Set<CmpOp>(['=', '!=', '<', '<=', '>', '>=']);
+const BIN_OPS = new Set<BinOp>(['+', '-', '*', '/', '\\', '**']);
+
 /** Render a single `Rule` in standard Clingo syntax. */
 export function ruleToString(rule: Rule): string {
   const names = ruleVarNames(rule);
   const renderTerm = (t: Term): string => {
-    if (t.kind === 'var') return names.get(t.name) ?? t.label ?? t.name;
+    if (t.kind === 'var') {
+      const display = names.get(t.name) ?? t.label ?? t.name;
+      assertVarIdent(display, 'variable');
+      return display;
+    }
     if (t.kind === 'fn') {
+      if (!Array.isArray(t.args)) throw new CodecError('expected function term args array');
       if (t.name === '') return `(${t.args.map(renderTerm).join(',')}${t.args.length === 1 ? ',' : ''})`;
+      assertIdent(t.name, 'function name', true);
       return t.args.length === 0 ? t.name : `${t.name}(${t.args.map(renderTerm).join(',')})`;
     }
-    if (t.kind === 'binop') return `(${renderTerm(t.left)}${t.op}${renderTerm(t.right)})`;
+    if (t.kind === 'binop') {
+      if (!BIN_OPS.has(t.op)) throw new CodecError(`invalid binary operator "${String(t.op)}"`);
+      return `(${renderTerm(t.left)}${t.op}${renderTerm(t.right)})`;
+    }
     if (t.kind === 'neg') return `-${renderTerm(t.term)}`;
     if (t.kind === 'abs') return `|${renderTerm(t.term)}|`;
     if (t.kind === 'range') return `${renderTerm(t.from)}..${renderTerm(t.to)}`;
-    if (t.kind === 'pool') return `(${t.terms.map(renderTerm).join(';')})`;
+    if (t.kind === 'pool') {
+      if (!Array.isArray(t.terms) || t.terms.length === 0) {
+        throw new CodecError('pool term requires at least one alternative');
+      }
+      return `(${t.terms.map(renderTerm).join(';')})`;
+    }
     return termToString(t);
   };
-  const renderAtom = (a: Atom): string => (a.args.length === 0 ? a.name : `${a.name}(${a.args.map(renderTerm).join(',')})`);
+  const renderAtom = (a: Atom): string => {
+    assertIdent(a.name, 'predicate name', true);
+    return a.args.length === 0 ? a.name : `${a.name}(${a.args.map(renderTerm).join(',')})`;
+  };
   const renderLit = (l: Literal | ConditionLiteral): string => {
     switch (l.kind) {
       case 'atom':
         return `${l.negated ? 'not ' : ''}${renderAtom(l.atom)}`;
       case 'cmp':
+        if (!CMP_OPS.has(l.op)) throw new CodecError(`invalid comparison operator "${String(l.op)}"`);
         return `${renderTerm(l.left)} ${l.op} ${renderTerm(l.right)}`;
       case 'aggregate': {
+        if (l.fn !== 'count') throw new CodecError(`unsupported aggregate "${String(l.fn)}"`);
         const elems = l.elements
           .map((e) => `${e.terms.map(renderTerm).join(',')}${e.condition.length ? ' : ' + e.condition.map(renderLit).join(', ') : ''}`)
           .join('; ');
         return `${l.negated ? 'not ' : ''}${l.lower ? `${renderTerm(l.lower)} <= ` : ''}#count{ ${elems} }${l.upper ? ` <= ${renderTerm(l.upper)}` : ''}`;
       }
+      default:
+        throw new CodecError(`unknown literal kind "${String((l as { kind?: unknown }).kind)}"`);
     }
   };
   let head = '';
@@ -597,6 +655,8 @@ export function ruleToString(rule: Rule): string {
       .map((e) => `${renderAtom(e.atom)}${e.condition.length ? ' : ' + e.condition.map(renderLit).join(', ') : ''}`)
       .join('; ');
     head = `${rule.head.lower ? `${renderTerm(rule.head.lower)} ` : ''}{ ${elems} }${rule.head.upper ? ` ${renderTerm(rule.head.upper)}` : ''}`;
+  } else if (rule.head.kind !== 'none') {
+    throw new CodecError(`unknown rule head kind "${String((rule.head as { kind?: unknown }).kind)}"`);
   }
   const body = rule.body.map(renderLit).join(', ');
   if (!body) return head ? `${head}.` : ':-.';

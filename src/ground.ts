@@ -12,9 +12,11 @@ import { program as normalizeProgram, ruleToString, ruleVarNames, type ProgramIn
 import {
   EvalError,
   arithmeticVars,
+  assertIdent,
   compareOp,
   evalTerm,
   expandTerm,
+  groundEquals,
   groundKey,
   hasExpandableTerm,
   isBound,
@@ -22,6 +24,7 @@ import {
   termVars,
   undo,
   unify,
+  type ExpansionBudget,
   type Substitution,
 } from './terms.js';
 import type {
@@ -103,16 +106,28 @@ export interface GroundProgram {
   shows: ShowSignature[] | null;
 }
 
-/** Options for `ground`. */
+/**
+ * Options for `ground`. Both values must be non-negative safe integers;
+ * anything else throws `GroundError`.
+ */
 export interface GroundOptions {
   /** Abort when more than this many ground atoms exist (guards against non-terminating programs). Default 1e6. */
   maxAtoms?: number;
+  /**
+   * Total step budget shared by body matching, head atom enumeration and
+   * range/pool expansion; exceeding it aborts. Default
+   * `min(Number.MAX_SAFE_INTEGER, max(maxAtoms * 2_000, 100_000))`. When set,
+   * it also caps any single range/pool expansion; otherwise that cap is
+   * `max(maxAtoms * 16, 1_024)`.
+   */
+  maxSteps?: number;
 }
 
 /**
- * Thrown for unsafe rules, invalid range/pool placement, non-integer aggregate
- * or choice bounds, and exceeding `maxAtoms`. An `EvalError` while instantiating
- * a rule is not rethrown; that instance is skipped instead.
+ * Thrown for invalid options, unsafe rules, invalid range/pool placement,
+ * non-integer aggregate or choice bounds, and exceeding `maxAtoms` or the
+ * step budget. An `EvalError` while instantiating a rule is not rethrown;
+ * that instance is skipped instead.
  */
 export class GroundError extends Error {}
 
@@ -182,6 +197,7 @@ function literalVars(l: Literal | ConditionLiteral, out: Set<string>): Set<strin
 }
 
 function rejectExpandableInAtom(atom: Atom, text: string): void {
+  assertIdent(atom.name, 'predicate name', true);
   for (const a of atom.args) {
     if (hasExpandableTerm(a)) {
       throw new GroundError(`range and pool terms are only allowed in rule heads and "=" assignments in "${text}"`);
@@ -203,6 +219,9 @@ function prepareLiteral(l: Literal, outsideVars: Set<string>, text: string): Pre
       return { kind: 'pos', lit: l, required, sig: sig(l.atom.name, l.atom.args.length) };
     }
     case 'cmp':
+      if (l.op !== '=' && (hasExpandableTerm(l.left) || hasExpandableTerm(l.right))) {
+        throw new GroundError(`range and pool terms are only allowed in rule heads and "=" assignments in "${text}"`);
+      }
       return { kind: 'cmp', lit: l };
     case 'aggregate': {
       const own = literalVars(l, new Set());
@@ -232,9 +251,13 @@ function prepareRule(rule: Rule): PreparedRule {
   const varNames = ruleVarNames(rule);
   // Variables outside each aggregate: head + other body literals.
   const headVars = new Set<string>();
-  if (rule.head.kind === 'atom') for (const a of rule.head.atom.args) termVars(a, headVars);
+  if (rule.head.kind === 'atom') {
+    assertIdent(rule.head.atom.name, 'predicate name', true);
+    for (const a of rule.head.atom.args) termVars(a, headVars);
+  }
   if (rule.head.kind === 'choice') {
     for (const e of rule.head.elements) {
+      assertIdent(e.atom.name, 'predicate name', true);
       for (const a of e.atom.args) termVars(a, headVars);
       for (const c of e.condition) literalVars(c, headVars);
     }
@@ -361,12 +384,49 @@ class Grounder {
   private rules = new Map<string, KRule>();
   private changed = false;
   private readonly maxAtoms: number;
+  private readonly maxSteps: number;
+  private remainingSteps: number;
+  private readonly maxExpansion: number;
 
   constructor(
     private readonly program: Program,
     options: GroundOptions,
   ) {
-    this.maxAtoms = options.maxAtoms ?? 1_000_000;
+    const maxAtoms = options.maxAtoms ?? 1_000_000;
+    if (typeof maxAtoms !== 'number' || !Number.isSafeInteger(maxAtoms) || maxAtoms < 0) {
+      throw new GroundError(`maxAtoms must be a non-negative safe integer, got ${String(maxAtoms)}`);
+    }
+    this.maxAtoms = maxAtoms;
+    const defaultSteps = Math.min(Number.MAX_SAFE_INTEGER, Math.max(maxAtoms * 2_000, 100_000));
+    const maxSteps = options.maxSteps ?? defaultSteps;
+    if (typeof maxSteps !== 'number' || !Number.isSafeInteger(maxSteps) || maxSteps < 0) {
+      throw new GroundError(`maxSteps must be a non-negative safe integer, got ${String(maxSteps)}`);
+    }
+    this.maxSteps = maxSteps;
+    this.remainingSteps = maxSteps;
+    this.maxExpansion = options.maxSteps ?? Math.min(Number.MAX_SAFE_INTEGER, Math.max(maxAtoms * 16, 1_024));
+  }
+
+  private makeExpansionBudget(): ExpansionBudget {
+    const cap = Math.min(this.remainingSteps, this.maxExpansion);
+    const b: ExpansionBudget = {
+      remaining: cap,
+      onExceed: () => {
+        throw new GroundError(`grounding step/expansion limit (${cap}) exceeded; is the program finite?`);
+      },
+    };
+    return b;
+  }
+
+  private consumeExpansion(b: ExpansionBudget, startCap: number): void {
+    this.remainingSteps -= startCap - b.remaining;
+  }
+
+  private tick(steps = 1): void {
+    if (steps > this.remainingSteps) {
+      throw new GroundError(`grounding step/expansion limit (${this.maxSteps}) exceeded; is the program finite?`);
+    }
+    this.remainingSteps -= steps;
   }
 
   run(): GroundProgram {
@@ -422,9 +482,11 @@ class Grounder {
     cb: () => void,
   ): void {
     if (items.length === 0) {
+      this.tick(1);
       cb();
       return;
     }
+    this.tick(1);
     const idx = items.findIndex((it) => this.ready(it, sub));
     if (idx < 0) {
       const unbound = new Set<string>();
@@ -465,7 +527,16 @@ class Grounder {
         if (lb && rb) {
           let holds: boolean;
           try {
-            holds = compareOp(op, evalTerm(left, sub), evalTerm(right, sub));
+            if (op === '=' && (hasExpandableTerm(left) || hasExpandableTerm(right))) {
+              const b = this.makeExpansionBudget();
+              const startCap = b.remaining;
+              const leftVals = expandTerm(left, sub, b);
+              const rightVals = expandTerm(right, sub, b);
+              this.consumeExpansion(b, startCap);
+              holds = leftVals.some((lv) => rightVals.some((rv) => groundEquals(lv, rv)));
+            } else {
+              holds = compareOp(op, evalTerm(left, sub), evalTerm(right, sub));
+            }
           } catch (e) {
             if (e instanceof EvalError) return;
             throw e;
@@ -476,7 +547,10 @@ class Grounder {
         const [v, valueTerm] = left.kind === 'var' && !lb ? [left.name, right] : [(right as { name: string }).name, left];
         let values: GroundTerm[];
         try {
-          values = expandTerm(valueTerm, sub);
+          const b = this.makeExpansionBudget();
+          const startCap = b.remaining;
+          values = expandTerm(valueTerm, sub, b);
+          this.consumeExpansion(b, startCap);
         } catch (e) {
           if (e instanceof EvalError) return;
           throw e;
@@ -497,15 +571,71 @@ class Grounder {
     return this.atomRec(atom.name, atom.args.map((a) => evalTerm(a, sub)));
   }
 
-  private expandAtom(atom: Atom, sub: Substitution): AtomRec[] {
-    let combos: GroundTerm[][] = [[]];
-    for (const arg of atom.args) {
-      const values = expandTerm(arg, sub);
-      const next: GroundTerm[][] = [];
-      for (const c of combos) for (const v of values) next.push([...c, v]);
-      combos = next;
+  private forEachExpandedAtom(atom: Atom, sub: Substitution, onAtom: (rec: AtomRec) => void): void {
+    type ArgDesc =
+      | { readonly kind: 'range'; readonly from: number; readonly to: number }
+      | { readonly kind: 'list'; readonly items: readonly GroundTerm[] };
+
+    const k = atom.args.length;
+    if (k === 0) {
+      this.tick(1);
+      onAtom(this.atomRec(atom.name, []));
+      return;
     }
-    return combos.map((args) => this.atomRec(atom.name, args));
+
+    const descriptors: ArgDesc[] = [];
+    let empty = false;
+    for (const arg of atom.args) {
+      if (arg.kind === 'range') {
+        const fv = evalTerm(arg.from, sub);
+        const tv = evalTerm(arg.to, sub);
+        if (fv.kind !== 'num' || !Number.isSafeInteger(fv.value)) {
+          throw new EvalError(`range requires integers, got ${termToString(fv)}`);
+        }
+        if (tv.kind !== 'num' || !Number.isSafeInteger(tv.value)) {
+          throw new EvalError(`range requires integers, got ${termToString(tv)}`);
+        }
+        const from = fv.value === 0 ? 0 : fv.value;
+        const to = tv.value === 0 ? 0 : tv.value;
+        if (from > to) empty = true;
+        descriptors.push({ kind: 'range', from, to });
+      } else if (!hasExpandableTerm(arg)) {
+        descriptors.push({ kind: 'list', items: [evalTerm(arg, sub)] });
+      } else {
+        const b = this.makeExpansionBudget();
+        const startCap = b.remaining;
+        const values = expandTerm(arg, sub, b);
+        this.consumeExpansion(b, startCap);
+        if (values.length === 0) empty = true;
+        descriptors.push({ kind: 'list', items: values });
+      }
+    }
+    if (empty) return;
+
+    const cursors = descriptors.map((d) => (d.kind === 'range' ? d.from : 0));
+    for (;;) {
+      this.tick(1);
+      const args = new Array<GroundTerm>(k);
+      for (let j = 0; j < k; j++) {
+        const d = descriptors[j]!;
+        const c = cursors[j]!;
+        args[j] = d.kind === 'range' ? { kind: 'num', value: c === 0 ? 0 : c } : d.items[c]!;
+      }
+      onAtom(this.atomRec(atom.name, args));
+
+      let pos = k - 1;
+      while (pos >= 0) {
+        const d = descriptors[pos]!;
+        const limit = d.kind === 'range' ? d.to : d.items.length - 1;
+        if (cursors[pos]! < limit) {
+          cursors[pos]! += 1;
+          break;
+        }
+        cursors[pos] = d.kind === 'range' ? d.from : 0;
+        pos -= 1;
+      }
+      if (pos < 0) break;
+    }
   }
 
   private instantiateCondition(items: PreparedLiteral[], sub: Substitution): KLit[] {
@@ -520,8 +650,10 @@ class Grounder {
   private boundValue(t: Term | undefined, sub: Substitution): number | null {
     if (!t) return null;
     const v = evalTerm(t, sub);
-    if (v.kind !== 'num') throw new GroundError(`aggregate bound must be an integer, got ${termToString(v)}`);
-    return v.value;
+    if (v.kind !== 'num' || !Number.isSafeInteger(v.value)) {
+      throw new GroundError(`aggregate bound must be an integer, got ${termToString(v)}`);
+    }
+    return v.value === 0 ? 0 : v.value;
   }
 
   private groundAggregate(
@@ -534,16 +666,15 @@ class Grounder {
     const elements = new Map<string, { tuple: string; cond: KLit[] }>();
     for (const el of item.elements) {
       this.match(el.condition, sub, trail, varNames, text, () => {
-        let tuple: string;
         try {
-          tuple = el.terms.map((t) => groundKey(evalTerm(t, sub))).join(',');
+          const tuple = el.terms.map((t) => groundKey(evalTerm(t, sub))).join(',');
+          const cond = this.instantiateCondition(el.condition, sub);
+          const key = `${tuple}|${cond.map((c) => (c.neg ? 'not ' : '') + c.atom.key).join(',')}`;
+          if (!elements.has(key)) elements.set(key, { tuple, cond });
         } catch (e) {
           if (e instanceof EvalError) return;
           throw e;
         }
-        const cond = this.instantiateCondition(el.condition, sub);
-        const key = `${tuple}|${cond.map((c) => (c.neg ? 'not ' : '') + c.atom.key).join(',')}`;
-        if (!elements.has(key)) elements.set(key, { tuple, cond });
       });
     }
     return {
@@ -577,22 +708,27 @@ class Grounder {
         if (head.kind === 'none') {
           this.addRule({ head: null, choice: null, body });
         } else if (head.kind === 'atom') {
-          for (const atom of this.expandAtom(head.atom, sub)) {
+          this.forEachExpandedAtom(head.atom, sub, (atom) => {
             this.addPossible(atom);
             this.addRule({ head: atom, choice: null, body });
-          }
+          });
         } else {
           const elements: { atom: AtomRec; cond: KLit[] }[] = [];
           const seen = new Set<string>();
           for (const el of pr.choice!.elements) {
             this.match(el.condition, sub, trail, varNames, text, () => {
-              const cond = this.instantiateCondition(el.condition, sub);
-              for (const atom of this.expandAtom(el.atom, sub)) {
-                const key = `${atom.key}|${cond.map((c) => (c.neg ? 'not ' : '') + c.atom.key).join(',')}`;
-                if (seen.has(key)) continue;
-                seen.add(key);
-                this.addPossible(atom);
-                elements.push({ atom, cond });
+              try {
+                const cond = this.instantiateCondition(el.condition, sub);
+                this.forEachExpandedAtom(el.atom, sub, (atom) => {
+                  const key = `${atom.key}|${cond.map((c) => (c.neg ? 'not ' : '') + c.atom.key).join(',')}`;
+                  if (seen.has(key)) return;
+                  seen.add(key);
+                  this.addPossible(atom);
+                  elements.push({ atom, cond });
+                });
+              } catch (e) {
+                if (e instanceof EvalError) return;
+                throw e;
               }
             });
           }

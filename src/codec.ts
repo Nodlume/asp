@@ -2,11 +2,10 @@
  * Bidirectional codecs between TypeScript values and ASP `GroundTerm`s, plus
  * phantom-typed `Expr<T>` and wildcard primitives shared with the rule builders.
  */
-import { termToString } from './terms.js';
+import { CodecError, assertIdent, termToString } from './terms.js';
 import type { GroundTerm, Term } from './types.js';
 
-/** Thrown when encoding an invalid JS value into a term or decoding an incompatible `GroundTerm`. */
-export class CodecError extends TypeError {}
+export { CodecError, assertIdent } from './terms.js';
 
 /** Bidirectional mapping between a TypeScript domain type `T` and an ASP `GroundTerm`. */
 export interface Codec<T> {
@@ -51,56 +50,59 @@ export type ArgInputs<Args extends readonly unknown[]> = {
   [I in keyof Args]: ArgInput<Args[I]>;
 };
 
-const IDENT_RE = /^[a-z][A-Za-z0-9_']*$/;
-const NEG_IDENT_RE = /^-?[a-z][A-Za-z0-9_']*$/;
-
-/** Validate a Clingo lowercase identifier (predicate, function, or symbol name). */
-export function assertIdent(name: string, what: string, allowNeg = false): void {
-  const ok = (allowNeg ? NEG_IDENT_RE : IDENT_RE).test(name) && name !== 'not' && name !== '-not';
-  if (!ok) {
-    throw new CodecError(
-      `invalid ${what} "${name}": expected a lowercase identifier matching ${allowNeg ? '[-][a-z][A-Za-z0-9_\']*' : '[a-z][A-Za-z0-9_\']*'} (and not "not")`,
-    );
-  }
-}
-
 let anonCounter = 0;
+
+const brandedExprs = new WeakSet<object>();
+
+/** Register a genuine `Expr` or `Var` object in the runtime brand registry. */
+export function brandExpr<E extends Expr<any>>(expr: E): E {
+  brandedExprs.add(expr);
+  return expr;
+}
 
 /** Allocate a fresh anonymous variable term (`_1`, `_2`, ...) with display label `_`. */
 export function freshWildcardTerm(): Term {
   return { kind: 'var', name: `_${++anonCounter}`, label: '_' };
 }
 
-/** Type guard for `Expr<T>`. */
+/** Type guard for genuine `Expr<T>` handles constructed by this package. */
 export function isExpr<T = unknown>(value: unknown): value is Expr<T> {
-  return typeof value === 'object' && value !== null && (value as { kind?: unknown }).kind === 'expr' && 'term' in value && 'codec' in value;
+  return typeof value === 'object' && value !== null && brandedExprs.has(value);
 }
 
 /** Type guard for the `_` wildcard token. */
 export function isWildcard(value: unknown): value is Wildcard {
-  return typeof value === 'object' && value !== null && (value as { kind?: unknown }).kind === 'wildcard';
+  return value === _;
 }
 
 /** Construct an `Expr<T>` wrapping an AST `Term` and its `Codec<T>`. */
 export function makeExpr<T>(term: Term, codec: Codec<T>): Expr<T> {
-  return { kind: 'expr', term, codec };
+  return brandExpr({ kind: 'expr', term, codec });
 }
 
 /** Convert an `ArgInput<T>` (expression, wildcard, or literal JS value) into an AST `Term`. */
 export function resolveArg<T>(codec: Codec<T>, input: ArgInput<T>): Term {
-  if (isWildcard(input)) return freshWildcardTerm();
+  if (input === _) return freshWildcardTerm();
   if (isExpr<T>(input)) return input.term;
-  return codec.encode(input);
+  return codec.encode(input as T);
 }
 
 /** Convert a `TermInput<T>` (expression or literal JS value, no wildcard) into an AST `Term`. */
 export function resolveTerm<T>(codec: Codec<T>, input: TermInput<T>): Term {
-  if (isWildcard(input)) throw new CodecError('wildcard "_" is only allowed inside predicate, tuple, or function arguments');
+  if (input === _) throw new CodecError('wildcard "_" is only allowed inside predicate, tuple, or function arguments');
   if (isExpr<T>(input)) return input.term;
-  return codec.encode(input);
+  return codec.encode(input as T);
 }
 
 // ------------------------------------------------------------------ built-in codecs
+
+function showBadTerm(term: unknown): string {
+  try {
+    return termToString(term as GroundTerm);
+  } catch {
+    return String(term);
+  }
+}
 
 /** Safe 53-bit signed integer codec (`{ kind: 'num' }`). */
 export const intCodec: Codec<number> = {
@@ -108,11 +110,13 @@ export const intCodec: Codec<number> = {
     if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
       throw new CodecError(`expected safe integer, got ${String(value)}`);
     }
-    return { kind: 'num', value };
+    return { kind: 'num', value: value === 0 ? 0 : value };
   },
   decode(term: GroundTerm): number {
-    if (term.kind !== 'num') throw new CodecError(`expected integer term, got ${termToString(term)}`);
-    return term.value;
+    if (!term || term.kind !== 'num' || typeof term.value !== 'number' || !Number.isSafeInteger(term.value)) {
+      throw new CodecError(`expected integer term, got ${showBadTerm(term)}`);
+    }
+    return term.value === 0 ? 0 : term.value;
   },
 };
 
@@ -123,7 +127,9 @@ export const strCodec: Codec<string> = {
     return { kind: 'str', value };
   },
   decode(term: GroundTerm): string {
-    if (term.kind !== 'str') throw new CodecError(`expected string term, got ${termToString(term)}`);
+    if (!term || term.kind !== 'str' || typeof term.value !== 'string') {
+      throw new CodecError(`expected string term, got ${showBadTerm(term)}`);
+    }
     return term.value;
   },
 };
@@ -135,19 +141,61 @@ export const boolCodec: Codec<boolean> = {
     return { kind: 'sym', name: value ? 'true' : 'false' };
   },
   decode(term: GroundTerm): boolean {
-    if (term.kind === 'sym' && term.name === 'true') return true;
-    if (term.kind === 'sym' && term.name === 'false') return false;
-    throw new CodecError(`expected boolean symbol (true/false), got ${termToString(term)}`);
+    if (term && term.kind === 'sym' && term.name === 'true') return true;
+    if (term && term.kind === 'sym' && term.name === 'false') return false;
+    throw new CodecError(`expected boolean symbol (true/false), got ${showBadTerm(term)}`);
   },
 };
 
-/** Passthrough codec for raw `GroundTerm` values. */
+function validateGroundTerm(term: GroundTerm, active: Set<object> = new Set()): GroundTerm {
+  if (!term || typeof term !== 'object') {
+    throw new CodecError(`expected GroundTerm object, got ${String(term)}`);
+  }
+  switch (term.kind) {
+    case 'num':
+      if (typeof term.value !== 'number' || !Number.isSafeInteger(term.value)) {
+        throw new CodecError(`expected safe integer GroundTerm, got ${String(term.value)}`);
+      }
+      return Object.is(term.value, -0) ? { kind: 'num', value: 0 } : term;
+    case 'str':
+      if (typeof term.value !== 'string') {
+        throw new CodecError(`expected string GroundTerm, got ${String(term.value)}`);
+      }
+      return term;
+    case 'sym':
+      assertIdent(term.name, 'symbol', true);
+      return term;
+    case 'fn': {
+      if (typeof term.name !== 'string' || !Array.isArray(term.args)) {
+        throw new CodecError('expected function GroundTerm with string name and args array');
+      }
+      if (term.name !== '') assertIdent(term.name, 'function name', true);
+      if (active.has(term)) throw new CodecError('cyclic GroundTerm is not allowed');
+      active.add(term);
+      let changed = false;
+      const nextArgs: GroundTerm[] = [];
+      for (let i = 0; i < term.args.length; i++) {
+        if (!Object.hasOwn(term.args, i)) throw new CodecError('sparse GroundTerm args array is not allowed');
+        const orig = term.args[i];
+        const clean = validateGroundTerm(orig, active);
+        if (clean !== orig) changed = true;
+        nextArgs.push(clean);
+      }
+      active.delete(term);
+      return changed ? { kind: 'fn', name: term.name, args: nextArgs } : term;
+    }
+    default:
+      throw new CodecError(`invalid GroundTerm kind "${String((term as { kind?: unknown }).kind)}"`);
+  }
+}
+
+/** Validated codec for raw `GroundTerm` values. */
 export const termCodec: Codec<GroundTerm> = {
   encode(value: GroundTerm): GroundTerm {
-    return value;
+    return validateGroundTerm(value);
   },
   decode(term: GroundTerm): GroundTerm {
-    return term;
+    return validateGroundTerm(term);
   },
 };
 
@@ -169,7 +217,8 @@ function symCodec(...allowed: string[]): Codec<string> | EnumSymCodec<string> {
         return { kind: 'sym', name: value };
       },
       decode(term: GroundTerm): string {
-        if (term.kind !== 'sym') throw new CodecError(`expected symbol term, got ${termToString(term)}`);
+        if (!term || term.kind !== 'sym') throw new CodecError(`expected symbol term, got ${showBadTerm(term)}`);
+        assertIdent(term.name, 'symbol', true);
         return term.name;
       },
     };

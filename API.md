@@ -5,7 +5,13 @@ Compact signatures. Import from `@quokkaquery/asp`.
 ## One-shot
 
 ```ts
-interface AnswerSetOptions { models?: number /* 1; 0 = all */; onModel?(m: Model): boolean | void; maxAtoms?: number /* 1e6 */ }
+interface AnswerSetOptions {
+  models?: number;      // 1; 0 = all
+  onModel?(m: Model): boolean | void;
+  maxAtoms?: number;    // 1e6
+  maxSteps?: number;    // min(MAX_SAFE_INTEGER, max(maxAtoms * 2_000, 100_000))
+  maxVars?: number;     // 2e6
+}
 function answerSets(input: ProgramInput, options?: AnswerSetOptions): SolveResult
 ```
 
@@ -117,7 +123,7 @@ function programToString(input: ProgramInput): string
 ## Grounding
 
 ```ts
-function ground(input: ProgramInput, options?: { maxAtoms?: number }): GroundProgram   // throws GroundError
+function ground(input: ProgramInput, options?: { maxAtoms?: number; maxSteps?: number }): GroundProgram   // throws GroundError
 function groundToString(gp: GroundProgram): string
 class GroundError extends Error {}
 
@@ -133,7 +139,8 @@ interface GroundProgram { atoms: GroundAtom[]; rules: GRule[]; shows: ShowSignat
 ## Solving
 
 ```ts
-function solve(gp: GroundProgram, options?: { models?: number; onModel?(m: Model): boolean | void }): SolveResult
+function solve(gp: GroundProgram, options?: { models?: number; onModel?(m: Model): boolean | void; maxVars?: number }): SolveResult
+class SolveError extends Error {}
 
 interface Model {
   get<Args extends readonly unknown[]>(pred: Predicate<Args>): Args[];

@@ -127,7 +127,7 @@ export {
   type GChoice,
 } from './ground.js';
 
-export { solve, type Model, type SolveOptions, type SolveResult } from './solver.js';
+export { solve, SolveError, type Model, type SolveOptions, type SolveResult } from './solver.js';
 export { SatSolver } from './sat.js';
 
 /** Combined grounder and solver options accepted by `answerSets`. */
@@ -135,9 +135,9 @@ export interface AnswerSetOptions extends GroundOptions, SolveOptions {}
 
 /**
  * Ground and solve a typed ASP program (or rule list / `{ rules, show }` spec)
- * in one call. `maxAtoms` goes to `ground`; `models` and `onModel` go to `solve`.
+ * in one call. `maxAtoms` and `maxSteps` go to `ground`; `models`, `onModel`, and `maxVars` go to `solve`.
  */
 export function answerSets(input: ProgramInput, options: AnswerSetOptions = {}): SolveResult {
-  const gp = ground(input, { maxAtoms: options.maxAtoms });
-  return solve(gp, { models: options.models, onModel: options.onModel });
+  const gp = ground(input, { maxAtoms: options.maxAtoms, maxSteps: options.maxSteps });
+  return solve(gp, { models: options.models, onModel: options.onModel, maxVars: options.maxVars });
 }
