@@ -19,6 +19,7 @@ import {
   given,
   ground,
   groundKey,
+  groundToString,
   isExpr,
   isWildcard,
   _,
@@ -337,5 +338,33 @@ describe('asp security regressions', () => {
     // Empty companion range produces 0 atoms in O(1) without expanding the huge first range
     const gp = ground([fact(p2(range(1, 50_000_000), range(5, 2)))], { maxAtoms: 15 });
     expect(gp.atoms).toHaveLength(0);
+  });
+
+  it('isolates undefined arithmetic alternatives inside pool() terms, validates program() inputs, and renders empty constraints in groundToString()', () => {
+    const d = predicate('d', t.int);
+    const p = predicate('p', t.int);
+    const r = predicate('r');
+    const [X, Y] = v.ints('X', 'Y');
+
+    // Undefined 10 / 0 inside pool(div(10, X), 1) skips only 10 / 0 while keeping alternative 1 so forbid() fires!
+    const poolConstraint = answerSets(
+      [
+        facts(d, [[0]]),
+        fact(p(1)),
+        forbid(d(X), eq(Y, pool(div(10, X), 1)), p(Y)),
+      ],
+      { models: 0 },
+    );
+    expect(poolConstraint.satisfiable).toBe(false);
+
+    const poolHead = answerSets([fact(p(pool(div(10, 0), 5)))], { models: 0 });
+    expect(poolHead.models.map((m) => m.toString())).toEqual(['p(5)']);
+
+    expect(() => program(null as unknown as never)).toThrow(CodecError);
+    expect(() => program(42 as unknown as never)).toThrow(CodecError);
+
+    // `forbid(not(r()))` where `r` is underivable simplifies to an empty-body integrity constraint `:-.`
+    const emptyConstraint = ground([forbid(not(r()))]);
+    expect(groundToString(emptyConstraint)).toBe(':-.');
   });
 });

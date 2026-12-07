@@ -202,24 +202,32 @@ export function compareOp(op: CmpOp, a: GroundTerm, b: GroundTerm): boolean {
   }
 }
 
+const domainEvalErrors = new WeakSet<EvalError>();
+
+function domainEvalError(message: string): EvalError {
+  const err = new EvalError(message);
+  domainEvalErrors.add(err);
+  return err;
+}
+
 function num(g: GroundTerm, what: string): number {
-  if (g.kind !== 'num') throw new EvalError(`${what} requires integers, got ${termToString(g)}`);
+  if (g.kind !== 'num') throw domainEvalError(`${what} requires integers, got ${termToString(g)}`);
   if (typeof g.value !== 'number' || !Number.isSafeInteger(g.value)) {
-    throw new EvalError(`${what} requires safe integers, got ${String(g.value)}`);
+    throw domainEvalError(`${what} requires safe integers, got ${String(g.value)}`);
   }
   return g.value === 0 ? 0 : g.value;
 }
 
 function safeInt(value: number, what: string): GroundTerm {
   if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
-    throw new EvalError(`integer overflow in ${what}`);
+    throw domainEvalError(`integer overflow in ${what}`);
   }
   return { kind: 'num', value: value === 0 ? 0 : value };
 }
 
 function evalPow(base: number, exp: number): GroundTerm {
   if (exp < 0) {
-    if (base === 0) throw new EvalError('zero to negative power');
+    if (base === 0) throw domainEvalError('zero to negative power');
     if (base === 1) return { kind: 'num', value: 1 };
     if (base === -1) return { kind: 'num', value: exp % 2 === 0 ? 1 : -1 };
     return { kind: 'num', value: 0 };
@@ -228,19 +236,19 @@ function evalPow(base: number, exp: number): GroundTerm {
   if (base === 0) return { kind: 'num', value: 0 };
   if (base === 1) return { kind: 'num', value: 1 };
   if (base === -1) return { kind: 'num', value: exp % 2 === 0 ? 1 : -1 };
-  if (exp >= 53) throw new EvalError('integer overflow in operator **');
+  if (exp >= 53) throw domainEvalError('integer overflow in operator **');
   let result = 1;
   let cur = base;
   let e = exp;
   while (e > 0) {
     if (e & 1) {
       result *= cur;
-      if (!Number.isSafeInteger(result)) throw new EvalError('integer overflow in operator **');
+      if (!Number.isSafeInteger(result)) throw domainEvalError('integer overflow in operator **');
     }
     e = Math.floor(e / 2);
     if (e > 0) {
       cur *= cur;
-      if (!Number.isSafeInteger(cur)) throw new EvalError('integer overflow in operator **');
+      if (!Number.isSafeInteger(cur)) throw domainEvalError('integer overflow in operator **');
     }
   }
   return safeInt(result, 'operator **');
@@ -287,10 +295,10 @@ export function evalTerm(t: Term, sub: Substitution): GroundTerm {
         case '*':
           return safeInt(l * r, 'operator *');
         case '/':
-          if (r === 0) throw new EvalError('division by zero');
+          if (r === 0) throw domainEvalError('division by zero');
           return safeInt(Math.trunc(l / r), 'operator /');
         case '\\':
-          if (r === 0) throw new EvalError('modulo by zero');
+          if (r === 0) throw domainEvalError('modulo by zero');
           return safeInt(l % r, 'operator \\');
         case '**':
           return evalPow(l, r);
@@ -306,7 +314,7 @@ export function evalTerm(t: Term, sub: Substitution): GroundTerm {
       if (v.kind === 'fn' && v.name !== '' && IDENT_RE.test(v.name) && v.name !== 'not') {
         return { kind: 'fn', name: `-${v.name}`, args: v.args };
       }
-      throw new EvalError(`cannot negate ${termToString(v)}`);
+      throw domainEvalError(`cannot negate ${termToString(v)}`);
     }
     case 'abs':
       return safeInt(Math.abs(num(evalTerm(t.term, sub), 'absolute value')), 'absolute value');
@@ -385,7 +393,15 @@ function expandTermWithBudget(t: Term, sub: Substitution, budget: ExpansionBudge
     case 'pool': {
       const out: GroundTerm[] = [];
       for (const alt of t.terms) {
-        const expanded = expandTermWithBudget(alt, sub, budget);
+        let expanded: GroundTerm[];
+        try {
+          expanded = expandTermWithBudget(alt, sub, budget);
+        } catch (err) {
+          if (err instanceof EvalError && domainEvalErrors.has(err)) {
+            continue;
+          }
+          throw err;
+        }
         if (expanded.length > budget.remaining) {
           budget.onExceed();
         }

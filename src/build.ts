@@ -495,6 +495,9 @@ function flattenRules(entries: ReadonlyArray<Rule | readonly Rule[]>): Rule[] {
 
 /** Normalize a `ProgramInput` into a `Program` AST. */
 export function program(input: ProgramInput): Program {
+  if (!input || typeof input !== 'object') {
+    throw new CodecError('expected program array or object');
+  }
   if (Array.isArray(input)) {
     return { rules: flattenRules(input), shows: null };
   }

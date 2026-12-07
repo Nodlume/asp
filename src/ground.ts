@@ -840,7 +840,11 @@ export function groundToString(gp: GroundProgram): string {
       head = `${r.choice.lower !== null ? `${r.choice.lower} ` : ''}{ ${r.choice.elements.map((e) => `${a(e.atom)}${e.cond.length ? ' : ' + e.cond.map(lit).join(',') : ''}`).join('; ')} }${r.choice.upper !== null ? ` ${r.choice.upper}` : ''}`;
     }
     const body = r.body.map(item).join(', ');
-    lines.push(body ? `${head}${head ? ' ' : ''}:- ${body}.` : `${head}.`);
+    if (head === '' && !body) {
+      lines.push(':-.');
+    } else {
+      lines.push(body ? `${head}${head ? ' ' : ''}:- ${body}.` : `${head}.`);
+    }
   }
   return lines.join('\n');
 }
